@@ -1,0 +1,41 @@
+# zhihu-monitor 配置模板。复制为 config.yaml（不入 git）并填入真实值。
+# 相对路径相对本文件所在目录解析。
+
+# 监控目标：同一 user_id 可配多条（推送到不同 webhook）
+targets:
+  - user_id: shui-qian-xiao-xi
+    user_name: 马前卒
+    webhook_url: https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_KEY
+
+# Netscape 格式 cookie 文件
+cookie_file: cookies/zhihu.com_cookies.txt
+
+data_dir: data
+log_dir: logs
+
+# 每轮抓取间隔（分钟）
+interval_minutes: 11
+
+# 每轮都发调试卡片
+debug_mode: false
+
+# 归档保留天数
+archive_max_days: 30
+
+# 静默多少小时后发心跳卡片
+silence_hours: 72
+
+# 每个用户错误报告卡片最小间隔（小时）
+error_report_interval_hours: 24
+
+# Cookie 过期提醒最小间隔（天）
+cookie_reminder_interval_days: 5
+
+# 连续多少轮 401/403 才判定 Cookie 失效（防抖知乎风控的瞬时 401）
+auth_failure_threshold: 3
+
+# Cookie 寿命按文件 mtime + 此天数推算
+cookie_lifetime_days: 14
+
+# 距推算过期日不足此天数时开始提醒
+cookie_expiry_threshold_days: 7
