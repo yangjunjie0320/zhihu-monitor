@@ -17,15 +17,13 @@ def _label(ct: ContentType) -> str:
 
 
 def _card(title: str, template: str, elements: list[dict]) -> dict:
+    # Inner card object only: im.v1 message.create takes it as the JSON content
     return {
-        "msg_type": "interactive",
-        "card": {
-            "header": {
-                "title": {"tag": "plain_text", "content": title},
-                "template": template,
-            },
-            "elements": elements,
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
         },
+        "elements": elements,
     }
 
 
@@ -126,14 +124,14 @@ def debug_card(uid: str, info: dict) -> dict:
 
 
 def card_title(card: dict) -> str:
-    return card.get("card", {}).get("header", {}).get("title", {}).get("content", "")
+    return card.get("header", {}).get("title", {}).get("content", "")
 
 
 def card_text(card: dict, max_len: int = 300) -> str:
     """Flatten markdown elements for logging / dry-run output."""
     parts = [
         el.get("content", "")
-        for el in card.get("card", {}).get("elements", [])
+        for el in card.get("elements", [])
         if el.get("tag") == "markdown"
     ]
     return " | ".join(parts)[:max_len]

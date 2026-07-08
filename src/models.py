@@ -15,10 +15,10 @@ class ContentType(StrEnum):
 
 @dataclass(frozen=True)
 class MonitorTarget:
-    """A Zhihu user to monitor and the Feishu webhook to notify."""
+    """A Zhihu user to monitor and the Feishu chats to notify."""
 
     user_id: str
-    webhook_url: str
+    chat_ids: tuple[str, ...]
     user_name: str = ""
 
     @property

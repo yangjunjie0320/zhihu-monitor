@@ -1,13 +1,19 @@
 # zhihu-monitor 配置模板。复制为 config.yaml（不入 git）并填入真实值。
 # 相对路径相对本文件所在目录解析。
 
-# 监控目标：同一 user_id 可配多条（推送到不同 webhook）
+# 飞书自建应用凭证（开放平台创建，需 im:message 发送权限并发版）
+app_id: cli_YOUR_APP_ID
+app_secret: YOUR_APP_SECRET
+
+# 监控目标：一个用户一条，chat_ids 为要推送的群列表。
+# 机器人拉进群后用 `uv run python main.py --list-chats` 查 chat_id。
 targets:
   - user_id: shui-qian-xiao-xi
     user_name: 马前卒
-    webhook_url: https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_KEY
+    chat_ids:
+      - oc_YOUR_CHAT_ID
 
-# Netscape 格式 cookie 文件
+# Netscape 格式 cookie 文件（cookie_refresh_enabled 时会被自动覆写）
 cookie_file: cookies/zhihu.com_cookies.txt
 
 data_dir: data
@@ -34,8 +40,12 @@ cookie_reminder_interval_days: 5
 # 连续多少轮 401/403 才判定 Cookie 失效（防抖知乎风控的瞬时 401）
 auth_failure_threshold: 3
 
-# Cookie 寿命按文件 mtime + 此天数推算
-cookie_lifetime_days: 14
-
-# 距推算过期日不足此天数时开始提醒
+# z_c0 距真实过期不足此天数时开始提醒
 cookie_expiry_threshold_days: 7
+
+# Cookie 自动刷新：从本机 Chrome 提取（需 Chrome 已登录知乎 + Keychain 授权）
+cookie_refresh_enabled: true
+# Chrome profile 名，空 = 默认 profile
+cookie_refresh_chrome_profile: ""
+# 两次提取之间的最小间隔（分钟）
+cookie_refresh_min_interval_minutes: 60

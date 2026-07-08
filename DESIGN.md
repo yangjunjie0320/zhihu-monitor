@@ -5,9 +5,10 @@
 ## 定位
 
 常驻服务，定期（默认 11 分钟）抓取若干知乎用户的回答/想法/文章，
-发现新内容后向配置的飞书 webhook 推送 interactive 卡片。
-功能对齐旧版（note/zhihu-monitor，Docker + supercronic），实现重写：
-uv 管依赖、config.yaml 管配置、launchd 常驻（无 Docker）。
+发现新内容后通过飞书自建应用（lark-oapi，app_id/app_secret）向配置的
+群 chat_id 推送 interactive 卡片。功能对齐旧版（note/zhihu-monitor，
+Docker + supercronic + webhook），实现重写：uv 管依赖、config.yaml 管配置、
+launchd 常驻（无 Docker）、Cookie 从本机 Chrome 自动刷新。
 
 ## 运行形态
 
@@ -16,7 +17,9 @@ uv 管依赖、config.yaml 管配置、launchd 常驻（无 Docker）。
   这两条日志措辞与 `maintain/verify.sh` 的 grep 断言是契约，两边同步改。
 - `--once`：跑一轮就退出。
 - `--dry-run`：真实抓取、做差异检测、组卡片，只打日志；
-  不发 webhook、不写 history/state/archive/sent（避免污染正式运行的判重状态）。
+  不发消息、不写 history/state/archive/sent/cookie 文件（避免污染正式运行状态）。
+  无需 app_id/app_secret 即可运行。
+- `--list-chats`：列出机器人所在的群（`chat_id\t群名`）后退出，用于配置 chat_ids。
 - 单轮内任何异常只记 ERROR 不退出服务；配置/Cookie 文件缺失属启动失败，exit 1。
 
 ## 结构
@@ -27,13 +30,15 @@ src/
 ├── config.py      # config.yaml -> frozen Settings；唯一配置读取点
 ├── models.py      # ContentType / MonitorTarget / Item（统一数据契约）
 ├── zhihu.py       # API v4 客户端 + 字段映射；raw dict 不出此文件
-├── card.py        # 纯函数组飞书卡片 dict
-├── sender.py      # 发送前存档 data/sent/，POST 重试 1s/3s/9s，校验响应 code
+├── card.py        # 纯函数组飞书卡片 dict（内层 card 对象，无 msg_type 包装）
+├── sender.py      # 发送前存档 data/sent/，im.v1.message.create，重试 1s/3s/9s
+├── chats.py       # --list-chats：分页列出机器人所在的群
 ├── history.py     # data/history/{uid}/{item_id}.json 版本历史，差异检测
 ├── archive.py     # data/archive/{date}/{type}/ 归档 + 按龄清理
 ├── state.py       # data/state.json（原子写）：心跳/错误/防抖/提醒时间戳
-├── pipeline.py    # 单轮流程：抓取→分级→判重→归档→通知
-├── cookies.py     # Netscape cookie 解析 + mtime 推算过期
+├── pipeline.py    # 单轮流程：刷新 cookie→抓取→分级→判重→归档→通知
+├── cookie_refresh.py  # 从本机 Chrome 提取 zhihu cookie，原子写回 Netscape 文件
+├── cookies.py     # Netscape cookie 解析 + z_c0 真实过期检查
 ├── text.py        # strip_html / extract_summary
 ├── timeutil.py    # 北京时区转换
 └── log.py         # console + TimedRotatingFileHandler（7 天）
@@ -59,7 +64,8 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 | 401/403/400 连续 >= auth_failure_threshold 轮 | critical | 记入 state，发 Cookie 失效卡（限频） |
 | API 5xx / 网络错误 | non-critical | WARNING，仅日志 |
 | 响应结构变化（解析失败） | non-critical | ERROR + raw 片段，仅日志，跳过该条 |
-| webhook 发送失败（重试耗尽） | critical | ERROR + 响应体，向上抛，由 pipeline 记日志 |
+| Cookie 刷新失败（Chrome 未登录/Keychain 拒绝等） | non-critical | WARNING，继续用旧 cookie 文件 |
+| 消息发送失败（单 chat 重试耗尽） | critical | ERROR + 响应码，不阻塞其他 chat |
 
 单个用户失败不阻塞其他用户。
 
@@ -70,7 +76,7 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 | [NEW] 新内容 | 首次见到的 item | 每次 |
 | [OK] 心跳 | silence_hours 无新内容 | 触发后重置计时 |
 | [ERROR] 错误报告 | 有 critical 错误积累 | error_report_interval_hours / 用户 |
-| [COOKIE] 过期提醒 | mtime + cookie_lifetime_days 距今 < 阈值，或持续 401 | cookie_reminder_interval_days，全局 |
+| [COOKIE] 过期提醒 | z_c0 距过期 < 阈值 / z_c0 缺失，或持续 401 | cookie_reminder_interval_days，全局 |
 | [DEBUG] 调试 | debug_mode=true | 每轮 |
 
 内容更新（updated）只归档，不发卡（沿旧版决定）。卡片一律无 emoji。
@@ -83,28 +89,45 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 
 ## 配置（config.yaml，不入 git；模板 config.example.yaml）
 
-targets（user_id/user_name/webhook_url 列表，同一 user 可对多个 webhook）、
+app_id、app_secret（自建应用凭证）、
+targets（user_id/user_name/chat_ids 列表，一个用户一条，chat_ids 为群列表）、
 cookie_file、data_dir、log_dir、interval_minutes、debug_mode、
 archive_max_days、silence_hours、error_report_interval_hours、
 cookie_reminder_interval_days、auth_failure_threshold、
-cookie_lifetime_days、cookie_expiry_threshold_days。
+cookie_expiry_threshold_days、cookie_refresh_enabled、
+cookie_refresh_chrome_profile、cookie_refresh_min_interval_minutes。
 相对路径相对 config.yaml 所在目录解析。未知键报错，防拼写错误静默失效。
 （暂不做环境变量覆盖：服务只有一份部署配置，无此需求。）
 
 ## Cookie
 
-Netscape 格式 `cookies/zhihu.com_cookies.txt`。启动缺失即 fatal。
-过期判断用文件 mtime + cookie_lifetime_days（14 天，沿旧版经验值），
-不信 cookie 文件内的 expires 字段。每轮重新读文件，rsync 新 cookie 后无需重启。
+Netscape 格式 `cookies/zhihu.com_cookies.txt`。启动缺失即 fatal。每轮重新读文件。
+
+**自动刷新**（cookie_refresh_enabled，默认开）：每轮开头从本机 Chrome
+提取 zhihu.com 域 cookie（yt-dlp 的 extract_cookies_from_browser，
+经 macOS Keychain 解密），校验登录态锚点 `z_c0` 在场后原子写回 cookie 文件
+（同目录临时文件 + os.replace）。节流 cookie_refresh_min_interval_minutes
+（默认 60）。任何失败 WARNING 并继续用旧文件。dry-run 只提取校验不写。
+
+**过期判断**：读 cookie 文件里 `z_c0` 的 expires 字段（真实过期时间），
+距过期 < cookie_expiry_threshold_days 或 `z_c0` 缺失即提醒。
+沿 feishu-link 的生产结论：Playwright 定期访问网站无法给 session cookie
+续期，唯一可靠来源是真实浏览器登录态。部署机的 Chrome 无人日常使用，
+cookie 真过期时需在部署机 Chrome 里重新登录知乎一次，服务自动拾取。
 
 ## 部署
 
 远端 yangjunjie@yangjunjie-mac-mini，launchd gui 域常驻（KeepAlive），
 脚本见 ../../maintain/。代码走 git（github.com:yangjunjie0320/zhihu-monitor），
-config.yaml 与 cookies 走 rsync，data/ 以远端为准永不从本机覆盖。
+config.yaml 走 rsync（cookie 文件只作首次种子，远端自刷新），
+data/ 以远端为准永不从本机覆盖。
+远端前置：装 Chrome 并登录知乎一次；首次运行 Keychain
+「Chrome Safe Storage」授权选「始终允许」。
 
 ## 已知脆弱点（沿旧版）
 
 1. 知乎 API v4 无文档，可能静默变更 → 解析失败显式 ERROR。
-2. Cookie 约 14~30 天寿命，失效表现为 401 或静默空数据。
+2. Cookie 失效表现为 401 或静默空数据；z_c0 过期需人工在部署机 Chrome 重登。
 3. 想法 block 类型可能扩充 → 未知类型跳过不崩。
+4. Chrome 大版本升级可能改 cookie 加密格式 → 升级 yt-dlp；
+   uv sync 重建 venv 后 Keychain ACL 可能需重新授权。

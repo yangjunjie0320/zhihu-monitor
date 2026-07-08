@@ -1,4 +1,4 @@
-"""One monitoring round: fetch -> classify errors -> diff -> archive -> notify."""
+"""One monitoring round: refresh cookies -> fetch -> classify -> diff -> archive -> notify."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import httpx
 from src import card
 from src.archive import Archive
 from src.config import Settings
+from src.cookie_refresh import refresh_from_chrome
 from src.cookies import days_until_expiry, load_cookie_header
 from src.history import ContentHistory
 from src.models import MonitorTarget
@@ -21,42 +22,42 @@ logger = logging.getLogger(__name__)
 
 
 class Pipeline:
-    """Runs monitoring rounds. With dry_run=True nothing is written or sent:
-    no history/state/archive/sent records, no webhook POSTs — fetch and log only."""
+    """Runs monitoring rounds.
 
-    def __init__(self, settings: Settings, http: httpx.AsyncClient, *, dry_run: bool) -> None:
+    With dry_run=True (sender is None) nothing is written or sent: no
+    history/state/archive/sent records, no cookie-file writes, no messages —
+    fetch and log only.
+    """
+
+    def __init__(self, settings: Settings, http: httpx.AsyncClient, sender: Sender | None) -> None:
         self._settings = settings
         self._http = http
-        self._dry_run = dry_run
+        self._sender = sender
+        self._dry_run = sender is None
         self._state = StateStore(settings.data_dir / "state.json")
         self._history = ContentHistory(settings.data_dir)
         self._archive = Archive(settings.data_dir)
-        self._sender = Sender(http, settings.data_dir)
 
-    async def _notify(self, webhook_url: str, payload: dict) -> None:
-        """Send a card, or log it in dry-run. Send failures are logged, not raised:
-        one webhook failing must not block other targets."""
-        if self._dry_run:
+    async def _notify(self, chat_ids: tuple[str, ...] | list[str], payload: dict) -> None:
+        """Send a card to chats, or log it in dry-run. Send failures are
+        logged inside Sender, never raised: one chat failing must not block others."""
+        if self._sender is None:
             logger.info(
-                "[dry-run] would send [%s] -> ...%s: %s",
-                card.card_title(payload), webhook_url[-20:], card.card_text(payload),
+                "[dry-run] would send [%s] -> %s: %s",
+                card.card_title(payload), list(chat_ids), card.card_text(payload),
             )
             return
-        try:
-            await self._sender.send(webhook_url, payload)
-        except RuntimeError as e:
-            logger.error("Notification failed for ...%s: %s", webhook_url[-20:], e)
+        await self._sender.send(list(chat_ids), payload)
 
     async def _send_cookie_reminder(self, days_left: int) -> None:
-        """Cookie reminder to all unique webhooks, rate limited globally."""
+        """Cookie reminder to all chats, rate limited globally."""
         if not self._state.should_send_cookie_reminder(
             self._settings.cookie_reminder_interval_days
         ):
             logger.debug("Cookie reminder suppressed by rate limit")
             return
         logger.warning("Sending cookie reminder (days_left=%d)", days_left)
-        for url in self._settings.unique_webhooks:
-            await self._notify(url, card.cookie_card(days_left))
+        await self._notify(self._settings.unique_chat_ids, card.cookie_card(days_left))
         if not self._dry_run:
             self._state.set_last_cookie_reminder()
 
@@ -90,11 +91,10 @@ class Pipeline:
                 self._state.add_error(uid, message)
         return True
 
-    async def _process_user(
-        self, uid: str, targets: list[MonitorTarget], client: ZhihuClient
-    ) -> None:
-        display = targets[0].display_name
-        logger.info("Processing user %s (%s) for %d webhooks", uid, display, len(targets))
+    async def _process_user(self, target: MonitorTarget, client: ZhihuClient) -> None:
+        uid = target.user_id
+        display = target.display_name
+        logger.info("Processing user %s (%s) for %d chats", uid, display, len(target.chat_ids))
 
         items, errors = await client.fetch_all(uid)
 
@@ -111,8 +111,7 @@ class Pipeline:
             for item in new_items:
                 if not self._dry_run:
                     self._archive.save(item)
-            for target in targets:
-                await self._notify(target.webhook_url, card.new_content_card(new_items, display))
+            await self._notify(target.chat_ids, card.new_content_card(new_items, display))
             if not self._dry_run:
                 self._state.set_last_new_content(uid)
 
@@ -127,11 +126,10 @@ class Pipeline:
             logger.info("No changes for %s (%s)", display, uid)
             if self._state.should_send_silence_reminder(uid, self._settings.silence_hours):
                 logger.info("Sending heartbeat for %s", display)
-                for target in targets:
-                    await self._notify(
-                        target.webhook_url,
-                        card.heartbeat_card(display, self._settings.silence_hours),
-                    )
+                await self._notify(
+                    target.chat_ids,
+                    card.heartbeat_card(display, self._settings.silence_hours),
+                )
                 if not self._dry_run:
                     # Reset the clock so the next heartbeat is one silence window away
                     self._state.set_last_new_content(uid)
@@ -142,8 +140,7 @@ class Pipeline:
         if self._state.should_send_error_report(uid, self._settings.error_report_interval_hours):
             user_errors = self._state.get_errors(uid)
             logger.info("Sending error report for %s (%d errors)", uid, len(user_errors))
-            for target in targets:
-                await self._notify(target.webhook_url, card.error_card(uid, user_errors))
+            await self._notify(target.chat_ids, card.error_card(uid, user_errors))
             if not self._dry_run:
                 self._state.set_last_error_report(uid)
                 self._state.clear_errors(uid)
@@ -156,8 +153,7 @@ class Pipeline:
                 "errors": len(errors),
                 "time": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
             }
-            for target in targets:
-                await self._notify(target.webhook_url, card.debug_card(uid, info))
+            await self._notify(target.chat_ids, card.debug_card(uid, info))
 
     async def run_once(self) -> None:
         """One full round over all configured users.
@@ -166,29 +162,28 @@ class Pipeline:
             RuntimeError: If the cookie file is missing or unparseable.
         """
         settings = self._settings
-        # Re-read cookies every round so a rsynced refresh needs no restart
+
+        # Best-effort refresh from Chrome first (throttled, failures keep old file)
+        if settings.cookie_refresh_enabled:
+            await refresh_from_chrome(settings, dry_run=self._dry_run)
+
+        # Re-read cookies every round so a refresh needs no restart
         cookie_header = load_cookie_header(settings.cookie_file)
 
         days_left = days_until_expiry(
-            settings.cookie_file,
-            settings.cookie_lifetime_days,
-            settings.cookie_expiry_threshold_days,
+            settings.cookie_file, settings.cookie_expiry_threshold_days
         )
         if days_left is not None:
-            logger.warning("Cookie expires in about %d days", days_left)
+            logger.warning("Login cookie z_c0 expires in about %d days", days_left)
             await self._send_cookie_reminder(days_left)
 
-        targets_by_uid: dict[str, list[MonitorTarget]] = {}
-        for target in settings.targets:
-            targets_by_uid.setdefault(target.user_id, []).append(target)
-
         client = ZhihuClient(self._http, cookie_header)
-        for uid, targets in targets_by_uid.items():
+        for target in settings.targets:
             try:
-                await self._process_user(uid, targets, client)
+                await self._process_user(target, client)
             except Exception:
                 # One user failing must not block the others
-                logger.exception("Failed to process user %s", uid)
+                logger.exception("Failed to process user %s", target.user_id)
 
         if not self._dry_run:
             self._archive.cleanup(settings.archive_max_days)
