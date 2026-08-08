@@ -18,17 +18,63 @@ def _item(item_id, ct, has_images=False):
     )
 
 
-def test_new_content_card_counts_and_grouping():
+def test_new_content_card_mixed_types_keeps_counts_and_labels():
     items = [
         _item("a1", ContentType.ANSWER),
         _item("a2", ContentType.ANSWER),
         _item("p1", ContentType.PIN, has_images=True),
     ]
     c = card.new_content_card(items, "马前卒")
-    assert card.card_title(c) == "[NEW] 知乎新内容 (3条) -- 马前卒"
+    assert card.card_title(c) == "[NEW] 马前卒 新内容 (3条)"
     text = card.card_text(c, max_len=10000)
     assert "2条回答 | 1条想法" in text
+    assert "**[回答]**" in text
     assert "[IMG]" in text
+
+
+def test_new_content_card_single_type_title_covers_type():
+    c = card.new_content_card([_item("a1", ContentType.ANSWER)], "toyama")
+    assert card.card_title(c) == "[NEW] toyama 回答"
+    text = card.card_text(c, max_len=10000)
+    # 标题已说明类型：无统计行、无类型前缀
+    assert "条回答" not in text
+    assert "**[回答]**" not in text
+
+
+def test_new_content_card_single_type_multiple_items_counts_in_title():
+    items = [_item("a1", ContentType.ANSWER), _item("a2", ContentType.ANSWER)]
+    assert card.card_title(card.new_content_card(items, "toyama")) == "[NEW] toyama 回答 (2条)"
+
+
+def test_new_content_card_generic_pin_title_not_rendered():
+    item = Item(
+        id="p1",
+        content_type=ContentType.PIN,
+        title="想法",
+        url="https://example.com/p1",
+        summary="想法正文",
+        created_time=datetime(2026, 7, 1, 12, 0),
+    )
+    c = card.new_content_card([item], "toyama")
+    assert card.card_title(c) == "[NEW] toyama 想法"
+    text = card.card_text(c, max_len=10000)
+    assert "[想法]" not in text
+    assert "想法正文" in text
+    assert "[07-01 12:00](https://example.com/p1)" in text
+
+
+def test_new_content_card_summary_drops_title_prefix():
+    item = Item(
+        id="p1",
+        content_type=ContentType.PIN,
+        title="首行标题",
+        url="https://example.com/p1",
+        summary="首行标题\n第二行内容",
+        created_time=datetime(2026, 7, 1, 12, 0),
+    )
+    text = card.card_text(card.new_content_card([item], "toyama"), max_len=10000)
+    assert text.count("首行标题") == 1
+    assert "第二行内容" in text
 
 
 def test_cards_contain_no_emoji():

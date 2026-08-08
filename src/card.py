@@ -38,33 +38,54 @@ def _summary_line(items: list[Item]) -> list[dict]:
     return [{"tag": "markdown", "content": " | ".join(parts)}, {"tag": "hr"}]
 
 
-def new_content_card(items: list[Item], user_name: str = "") -> dict:
-    """Header + per-type counts, then items grouped by type."""
-    elements = _summary_line(items)
+# 解析器的占位标题（无实际标题时不渲染标题行，避免「[想法] 想法」式重复）
+_GENERIC_TITLES = ("想法", "无标题")
 
+
+def _item_element(item: Item, single_type: bool) -> dict:
+    time_str = item.created_time.strftime("%m-%d %H:%M")
+    image_tag = " [IMG]" if item.has_images else ""
+
+    if item.title in _GENERIC_TITLES:
+        # 占位标题：直接摘要，时间文字兼作原文链接
+        body = f"{item.summary}{image_tag}\n[{time_str}]({item.url})"
+        return {"tag": "markdown", "content": body}
+
+    # 摘要以标题开头（想法取首行作标题）时去掉重复前缀
+    summary = item.summary
+    if summary.startswith(item.title):
+        summary = summary[len(item.title):].lstrip("\n ")
+    # 单一类型时卡片标题已说明类型，省略前缀
+    label_prefix = "" if single_type else f"**[{_label(item.content_type)}]** "
+    lines = [f"{label_prefix}[{item.title}]({item.url}){image_tag}"]
+    if summary:
+        lines.append(summary)
+    lines.append(time_str)
+    return {"tag": "markdown", "content": "\n".join(lines)}
+
+
+def new_content_card(items: list[Item], user_name: str = "") -> dict:
+    """Title `[NEW] {user} {type}`; body repeats no type info the title covers."""
     grouped: dict[ContentType, list[Item]] = {}
     for item in items:
         grouped.setdefault(item.content_type, []).append(item)
+    single_type = len(grouped) == 1
+
+    # 混合类型才需要统计行，单一类型标题已说明
+    elements = [] if single_type else _summary_line(items)
 
     for ct in _TYPE_ORDER:
         for item in grouped.get(ct, []):
-            time_str = item.created_time.strftime("%m-%d %H:%M")
-            image_tag = " [IMG]" if item.has_images else ""
-            elements.append({
-                "tag": "markdown",
-                "content": (
-                    f"**[{_label(ct)}]** [{item.title}]({item.url}){image_tag}\n"
-                    f"{item.summary}\n"
-                    f"{time_str}"
-                ),
-            })
+            elements.append(_item_element(item, single_type))
         if grouped.get(ct):
             elements.append({"tag": "hr"})
     if elements and elements[-1].get("tag") == "hr":
         elements.pop()
 
-    name_suffix = f" -- {user_name}" if user_name else ""
-    return _card(f"[NEW] 知乎新内容 ({len(items)}条){name_suffix}", "blue", elements)
+    who = user_name or "知乎"
+    kind = _label(next(iter(grouped))) if single_type else "新内容"
+    count_suffix = f" ({len(items)}条)" if len(items) > 1 else ""
+    return _card(f"[NEW] {who} {kind}{count_suffix}", "blue", elements)
 
 
 def heartbeat_card(display_name: str, silence_hours: int) -> dict:
