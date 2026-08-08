@@ -8,8 +8,9 @@ _TYPE_LABELS = {
     ContentType.ANSWER: "回答",
     ContentType.PIN: "想法",
     ContentType.ARTICLE: "文章",
+    ContentType.ACTIVITY: "动态",
 }
-_TYPE_ORDER = [ContentType.ANSWER, ContentType.PIN, ContentType.ARTICLE]
+_TYPE_ORDER = [ContentType.ANSWER, ContentType.PIN, ContentType.ARTICLE, ContentType.ACTIVITY]
 
 
 def _label(ct: ContentType) -> str:

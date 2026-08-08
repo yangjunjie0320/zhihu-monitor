@@ -5,6 +5,8 @@
 ## 定位
 
 常驻服务，定期（默认 11 分钟）抓取若干知乎用户的回答/想法/文章，
+以及动态（monitor_activities 开启时，v3 moments 接口；只取赞同等
+非创建类动作，创建类动作与回答/想法/文章监控重复，跳过防双发），
 发现新内容后通过飞书自建应用（lark-oapi，app_id/app_secret）向配置的
 群 chat_id 推送 interactive 卡片。功能对齐旧版（note/zhihu-monitor，
 Docker + supercronic + webhook），实现重写：uv 管依赖、config.yaml 管配置、
@@ -29,7 +31,7 @@ main.py            # argparse 入口，服务循环
 src/
 ├── config.py      # config.yaml -> frozen Settings；唯一配置读取点
 ├── models.py      # ContentType / MonitorTarget / Item（统一数据契约）
-├── zhihu.py       # API v4 客户端 + 字段映射；raw dict 不出此文件
+├── zhihu.py       # API v4 + v3 moments 客户端 + 字段映射；raw dict 不出此文件
 ├── card.py        # 纯函数组飞书卡片 dict（内层 card 对象，无 msg_type 包装）
 ├── sender.py      # 发送前存档 data/sent/，im.v1.message.create，重试 1s/3s/9s
 ├── chats.py       # --list-chats：分页列出机器人所在的群
@@ -49,6 +51,11 @@ src/
 所有解析器返回 frozen `Item(id, content_type, title, url, summary,
 created_time, has_images, content_hash)`。content_hash = md5(title|updated_ts)。
 字段缺失留默认值，不占位编造。
+
+动态（ContentType.ACTIVITY）的 Item：id = `{verb 小写}_{target_id}`
+（同一目标被赞同一次只推一次）；title = `{action_text}：{目标标题}`；
+summary 带目标作者名；created_time 取动作发生时间；卡片标签 [动态]。
+创建类 verb（MEMBER_ANSWER_QUESTION / MEMBER_CREATE_*）解析时返回 None 跳过。
 
 ## 差异检测
 
@@ -94,6 +101,8 @@ targets（user_id/user_name/chat_ids 列表，一个用户一条，chat_ids 为�
 cookie_file、data_dir、log_dir、interval_minutes、debug_mode、
 archive_max_days、silence_hours、error_report_interval_hours、
 cookie_reminder_interval_days、auth_failure_threshold、
+monitor_activities（默认 false；开启后所有 target 的动态并入监控，
+首次开启前需预热 history，否则最近一页旧动态会全量推送）、
 cookie_expiry_threshold_days、cookie_refresh_enabled、
 cookie_refresh_chrome_profile、cookie_refresh_min_interval_minutes。
 相对路径相对 config.yaml 所在目录解析。未知键报错，防拼写错误静默失效。
@@ -126,7 +135,8 @@ data/ 以远端为准永不从本机覆盖。
 
 ## 已知脆弱点（沿旧版）
 
-1. 知乎 API v4 无文档，可能静默变更 → 解析失败显式 ERROR。
+1. 知乎 API v4 / v3 moments 无文档，可能静默变更 → 解析失败显式 ERROR；
+   moments 的 verb 类型可能扩充 → 未知非创建类 verb 按 action_text 推送。
 2. Cookie 失效表现为 401 或静默空数据；z_c0 过期需人工在部署机 Chrome 重登。
 3. 想法 block 类型可能扩充 → 未知类型跳过不崩。
 4. Chrome 大版本升级可能改 cookie 加密格式 → 升级 yt-dlp；

@@ -40,6 +40,10 @@ cookie_reminder_interval_days: 5
 # 连续多少轮 401/403 才判定 Cookie 失效（防抖知乎风控的瞬时 401）
 auth_failure_threshold: 3
 
+# 监控用户动态（赞同等非创建类动作，v3 moments 接口）。
+# 首次开启前先预热 history（见 DESIGN.md），否则最近一页旧动态会全量推送。
+monitor_activities: false
+
 # z_c0 距真实过期不足此天数时开始提醒
 cookie_expiry_threshold_days: 7
 

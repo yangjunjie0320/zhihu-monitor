@@ -11,6 +11,7 @@ class ContentType(StrEnum):
     ANSWER = "answer"
     PIN = "pin"
     ARTICLE = "article"
+    ACTIVITY = "activity"
 
 
 @dataclass(frozen=True)

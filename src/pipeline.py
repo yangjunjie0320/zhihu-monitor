@@ -177,7 +177,9 @@ class Pipeline:
             logger.warning("Login cookie z_c0 expires in about %d days", days_left)
             await self._send_cookie_reminder(days_left)
 
-        client = ZhihuClient(self._http, cookie_header)
+        client = ZhihuClient(
+            self._http, cookie_header, include_activities=settings.monitor_activities
+        )
         for target in settings.targets:
             try:
                 await self._process_user(target, client)

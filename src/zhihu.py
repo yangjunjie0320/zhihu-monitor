@@ -1,4 +1,4 @@
-"""Zhihu API v4 client and field mapping. Raw API dicts never leave this module."""
+"""Zhihu API v4 / v3 moments client and field mapping. Raw API dicts never leave this module."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from src.timeutil import timestamp_to_beijing
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://www.zhihu.com/api/v4"
+_MOMENTS_URL = "https://www.zhihu.com/api/v3/moments"
 _AUTH_ERROR_CODES = (400, 401, 403)
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -104,6 +105,58 @@ def parse_article(raw: dict) -> Item:
     )
 
 
+def _moment_target_url(target: dict) -> str:
+    ttype = target.get("type", "")
+    tid = target.get("id", "")
+    if ttype == "answer":
+        qid = (target.get("question") or {}).get("id", "")
+        return f"https://www.zhihu.com/question/{qid}/answer/{tid}"
+    if ttype == "article":
+        return f"https://zhuanlan.zhihu.com/p/{tid}"
+    if ttype == "pin":
+        return f"https://www.zhihu.com/pin/{tid}"
+    if ttype == "question":
+        return f"https://www.zhihu.com/question/{tid}"
+    return str(target.get("url", ""))
+
+
+def parse_activity(raw: dict) -> Item | None:
+    """Map a v3 moments feed entry to an Item.
+
+    Returns None for creation verbs (answer/pin/article creation is already
+    covered by the per-kind endpoints; pushing them here would double-notify).
+    Unknown non-creation verbs are kept, labeled by their action_text.
+    """
+    verb = raw.get("verb", "")
+    if verb == "MEMBER_ANSWER_QUESTION" or verb.startswith("MEMBER_CREATE_"):
+        return None
+
+    target = raw.get("target") or {}
+    target_id = str(target["id"])
+    action = raw.get("action_text") or verb or "动态"
+    title = (
+        target.get("title")
+        or (target.get("question") or {}).get("title")
+        or extract_summary(strip_html(target.get("excerpt", "")))
+        or "无标题"
+    )
+    author = (target.get("author") or {}).get("name", "")
+    summary = extract_summary(strip_html(target.get("excerpt", "")))
+    if author:
+        summary = f"作者：{author}" + (f"\n{summary}" if summary else "")
+    created_ts = raw.get("created_time", 0)
+    return Item(
+        id=f"{verb.lower()}_{target_id}",
+        content_type=ContentType.ACTIVITY,
+        title=f"{action}：{title}",
+        url=_moment_target_url(target),
+        summary=summary,
+        created_time=timestamp_to_beijing(created_ts),
+        has_images=False,
+        content_hash=_content_hash(title, created_ts),
+    )
+
+
 class _Endpoint:
     def __init__(self, path: str, include: str, parse: Callable[[dict], Item], sorted_: bool):
         self.path = path
@@ -139,12 +192,19 @@ FetchErrors = list[tuple[str, bool]]
 
 
 class ZhihuClient:
-    """Async client for the three per-user content endpoints."""
+    """Async client for the per-user content endpoints (v4) and activities (v3 moments)."""
 
-    def __init__(self, http: httpx.AsyncClient, cookie_header: str, limit: int = 5) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        cookie_header: str,
+        limit: int = 5,
+        include_activities: bool = False,
+    ) -> None:
         self._http = http
         self._cookie_header = cookie_header
         self._limit = limit
+        self._include_activities = include_activities
 
     def _headers(self, uid: str) -> dict[str, str]:
         return {
@@ -180,17 +240,46 @@ class ZhihuClient:
         logger.info("Fetched %d %s for %s", len(items), kind, uid)
         return items
 
+    async def _fetch_activities(self, uid: str) -> list[Item]:
+        resp = await self._http.get(
+            f"{_MOMENTS_URL}/{uid}/activities",
+            params={"limit": "10", "desktop": "true"},
+            headers=self._headers(uid),
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        items: list[Item] = []
+        for raw in data.get("data", []):
+            try:
+                item = parse_activity(raw)
+                if item is not None:
+                    items.append(item)
+            except (KeyError, TypeError, ValueError) as e:
+                snippet = json.dumps(raw, ensure_ascii=False)[:200]
+                logger.error("Failed to parse activities for %s: %s -- raw: %s", uid, e, snippet)
+        logger.info("Fetched %d activities for %s", len(items), uid)
+        return items
+
     async def fetch_all(self, uid: str) -> tuple[list[Item], FetchErrors]:
-        """Fetch answers, pins, and articles; one kind failing does not block the rest.
+        """Fetch answers, pins, articles, and (optionally) activities;
+        one kind failing does not block the rest.
 
         Returns:
             (items, errors) where errors are (message, is_critical) tuples.
         """
         items: list[Item] = []
         errors: FetchErrors = []
-        for kind in _ENDPOINTS:
+        kinds = list(_ENDPOINTS)
+        if self._include_activities:
+            kinds.append("activities")
+        for kind in kinds:
             try:
-                items.extend(await self._fetch_kind(uid, kind))
+                if kind == "activities":
+                    items.extend(await self._fetch_activities(uid))
+                else:
+                    items.extend(await self._fetch_kind(uid, kind))
             except httpx.HTTPStatusError as e:
                 code = e.response.status_code
                 if code in _AUTH_ERROR_CODES:
