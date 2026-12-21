@@ -53,7 +53,13 @@ class ContentHistory:
         """Classify items against recorded history without writing anything."""
         new_items: list[Item] = []
         updated_items: list[Item] = []
+        seen: set[str] = set()
         for item in items:
+            # Zhihu pages overlap (they return more than `limit`), so one batch
+            # can hold the same item twice; count it once.
+            if item.id in seen:
+                continue
+            seen.add(item.id)
             latest = self._latest_hash(uid, item.id)
             if latest is None:
                 new_items.append(item)

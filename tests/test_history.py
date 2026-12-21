@@ -47,3 +47,10 @@ def test_diff_batch_is_read_only(tmp_path):
     new2, _ = history.diff_batch("u", [_item()])
     assert [i.id for i in new2] == ["1"]
     assert not (tmp_path / "history").exists() or not any((tmp_path / "history").rglob("*.json"))
+
+
+def test_duplicate_in_batch_counted_once(tmp_path):
+    history = ContentHistory(tmp_path)
+    new, updated = history.record_batch("u", [_item(), _item()])
+    assert [i.id for i in new] == ["1"]
+    assert updated == []
