@@ -64,8 +64,11 @@ def _item_element(item: Item, single_type: bool) -> dict:
     return {"tag": "markdown", "content": "\n".join(lines)}
 
 
-def new_content_card(items: list[Item], user_name: str = "") -> dict:
-    """Title `[NEW] {user} {type}`; body repeats no type info the title covers."""
+def new_content_card(items: list[Item], user_name: str = "", tag: str = "[NEW]") -> dict:
+    """Title `{tag} {user} {type}`; body repeats no type info the title covers.
+
+    tag is `[NEW]` for live rounds and `[补发]` for --backfill-since.
+    """
     grouped: dict[ContentType, list[Item]] = {}
     for item in items:
         grouped.setdefault(item.content_type, []).append(item)
@@ -85,7 +88,7 @@ def new_content_card(items: list[Item], user_name: str = "") -> dict:
     who = user_name or "知乎"
     kind = _label(next(iter(grouped))) if single_type else "新内容"
     count_suffix = f" ({len(items)}条)" if len(items) > 1 else ""
-    return _card(f"[NEW] {who} {kind}{count_suffix}", "blue", elements)
+    return _card(f"{tag} {who} {kind}{count_suffix}", "blue", elements)
 
 
 def heartbeat_card(display_name: str, silence_hours: int) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 
 import httpx
 
@@ -19,6 +20,8 @@ from src.timeutil import now_beijing
 from src.zhihu import ZhihuClient
 
 logger = logging.getLogger(__name__)
+
+BACKFILL_CARD_SIZE = 10
 
 
 class Pipeline:
@@ -154,6 +157,66 @@ class Pipeline:
                 "time": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
             }
             await self._notify(target.chat_ids, card.debug_card(uid, info))
+
+    async def run_backfill(self, since: datetime) -> int:
+        """Fetch everything created since `since` and push what history has not seen.
+
+        Aborts a user on any fetch error (including 401) without writing or
+        sending, so a partial page never gets recorded as "seen". Never touches
+        state.json: the live service may be running alongside.
+
+        Returns:
+            Number of users that failed (0 means all succeeded).
+        """
+        settings = self._settings
+        if settings.cookie_refresh_enabled:
+            await refresh_from_chrome(settings, dry_run=self._dry_run)
+        cookie_header = load_cookie_header(settings.cookie_file)
+        client = ZhihuClient(
+            self._http, cookie_header, include_activities=settings.monitor_activities
+        )
+        since_ts = int(since.timestamp())
+        logger.info("Backfill since %s", since.strftime("%Y-%m-%d %H:%M %z"))
+
+        failed = 0
+        for target in settings.targets:
+            uid, display = target.user_id, target.display_name
+            try:
+                items, errors = await client.fetch_since(uid, since_ts)
+                if errors:
+                    failed += 1
+                    logger.error(
+                        "Backfill aborted for %s, nothing written or sent: %s",
+                        uid, "; ".join(msg for msg, _ in errors),
+                    )
+                    continue
+
+                if self._dry_run:
+                    new_items, updated_items = self._history.diff_batch(uid, items)
+                else:
+                    new_items, updated_items = self._history.record_batch(uid, items)
+                logger.info(
+                    "Backfill %s (%s): fetched %d, new %d, updated %d",
+                    display, uid, len(items), len(new_items), len(updated_items),
+                )
+                if not self._dry_run:
+                    for item in new_items:
+                        self._archive.save(item)
+                    for item in updated_items:
+                        self._archive.save(
+                            item, version=self._history.version_count(uid, item.id)
+                        )
+
+                new_items.sort(key=lambda i: i.created_time)
+                for start in range(0, len(new_items), BACKFILL_CARD_SIZE):
+                    chunk = new_items[start:start + BACKFILL_CARD_SIZE]
+                    await self._notify(
+                        target.chat_ids, card.new_content_card(chunk, display, tag="[补发]")
+                    )
+            except Exception:
+                failed += 1
+                logger.exception("Backfill failed for %s", uid)
+        return failed
 
     async def run_once(self) -> None:
         """One full round over all configured users.

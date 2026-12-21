@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 import httpx
 
@@ -158,11 +158,19 @@ def parse_activity(raw: dict) -> Item | None:
 
 
 class _Endpoint:
-    def __init__(self, path: str, include: str, parse: Callable[[dict], Item], sorted_: bool):
+    def __init__(
+        self,
+        path: str,
+        include: str,
+        parse: Callable[[dict], Item],
+        sorted_: bool,
+        ts_key: str,
+    ):
         self.path = path
         self.include = include
         self.parse = parse
         self.sorted = sorted_
+        self.ts_key = ts_key  # raw field holding the creation unix time
 
 
 _ENDPOINTS = {
@@ -172,23 +180,39 @@ _ENDPOINTS = {
         "voteup_count,comment_count,question.title",
         parse_answer,
         sorted_=True,
+        ts_key="created_time",
     ),
     "pins": _Endpoint(
         "pins",
         "data[*].content,created,updated,comment_count,reaction_count",
         parse_pin,
         sorted_=False,
+        ts_key="created",
     ),
     "articles": _Endpoint(
         "articles",
         "data[*].content,excerpt,created,updated,voteup_count,comment_count,image_url,title",
         parse_article,
         sorted_=True,
+        ts_key="created",
     ),
 }
 
 # (message, is_critical): critical means sustained auth failure -> cookie card
 FetchErrors = list[tuple[str, bool]]
+
+_BACKFILL_PAGE_SIZE = 20
+_BACKFILL_MAX_PAGES = 10
+
+
+class _Page:
+    """One parsed API page plus what paging needs from the raw response."""
+
+    def __init__(self, items: list[Item], raw_ts: list[int], is_end: bool, next_url: str):
+        self.items = items
+        self.raw_ts = raw_ts  # creation times of every raw entry, parsed or skipped
+        self.is_end = is_end
+        self.next_url = next_url
 
 
 class ZhihuClient:
@@ -214,53 +238,106 @@ class ZhihuClient:
             "Cookie": self._cookie_header,
         }
 
-    async def _fetch_kind(self, uid: str, kind: str) -> list[Item]:
-        ep = _ENDPOINTS[kind]
-        params = {"include": ep.include, "limit": str(self._limit), "offset": "0"}
-        if ep.sorted:
-            params["sort_by"] = "created"
-
-        resp = await self._http.get(
-            f"{_BASE_URL}/members/{uid}/{ep.path}",
-            params=params,
-            headers=self._headers(uid),
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    def _parse_page(self, uid: str, kind: str, data: dict) -> _Page:
+        if kind == "activities":
+            parse: Callable[[dict], Item | None] = parse_activity
+            ts_key = "created_time"
+        else:
+            parse = _ENDPOINTS[kind].parse
+            ts_key = _ENDPOINTS[kind].ts_key
 
         items: list[Item] = []
+        raw_ts: list[int] = []
         for raw in data.get("data", []):
+            ts = raw.get(ts_key) if isinstance(raw, dict) else None
+            if isinstance(ts, int | float):
+                raw_ts.append(int(ts))
             try:
-                items.append(ep.parse(raw))
+                item = parse(raw)
             except (KeyError, TypeError, ValueError) as e:
                 # API response shape changed: log with raw snippet, skip the entry
                 snippet = json.dumps(raw, ensure_ascii=False)[:200]
                 logger.error("Failed to parse %s for %s: %s -- raw: %s", kind, uid, e, snippet)
-        logger.info("Fetched %d %s for %s", len(items), kind, uid)
-        return items
+                continue
+            if item is not None:
+                items.append(item)
+
+        paging = data.get("paging") or {}
+        return _Page(
+            items,
+            raw_ts,
+            is_end=bool(paging.get("is_end", True)),
+            next_url=str(paging.get("next") or ""),
+        )
+
+    async def _get_json(self, uid: str, url: str, params: dict | None = None) -> dict:
+        resp = await self._http.get(url, params=params, headers=self._headers(uid), timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def _fetch_kind_page(self, uid: str, kind: str, limit: int, offset: int) -> _Page:
+        ep = _ENDPOINTS[kind]
+        params = {"include": ep.include, "limit": str(limit), "offset": str(offset)}
+        if ep.sorted:
+            params["sort_by"] = "created"
+        data = await self._get_json(uid, f"{_BASE_URL}/members/{uid}/{ep.path}", params)
+        return self._parse_page(uid, kind, data)
+
+    async def _fetch_kind(self, uid: str, kind: str) -> list[Item]:
+        page = await self._fetch_kind_page(uid, kind, self._limit, 0)
+        logger.info("Fetched %d %s for %s", len(page.items), kind, uid)
+        return page.items
+
+    async def _fetch_activities_page(self, uid: str, next_url: str = "") -> _Page:
+        if next_url:
+            # paging.next is an absolute URL; only follow it on zhihu's own host
+            if not next_url.startswith(_MOMENTS_URL + "/"):
+                raise ValueError(f"unexpected activities paging url: {next_url[:120]}")
+            data = await self._get_json(uid, next_url)
+        else:
+            data = await self._get_json(
+                uid, f"{_MOMENTS_URL}/{uid}/activities", {"limit": "10", "desktop": "true"}
+            )
+        return self._parse_page(uid, "activities", data)
 
     async def _fetch_activities(self, uid: str) -> list[Item]:
-        resp = await self._http.get(
-            f"{_MOMENTS_URL}/{uid}/activities",
-            params={"limit": "10", "desktop": "true"},
-            headers=self._headers(uid),
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        page = await self._fetch_activities_page(uid)
+        logger.info("Fetched %d activities for %s", len(page.items), uid)
+        return page.items
 
+    async def _fetch_kind_since(self, uid: str, kind: str, since_ts: int) -> list[Item]:
+        """Page back through one kind until entries are older than since_ts."""
         items: list[Item] = []
-        for raw in data.get("data", []):
-            try:
-                item = parse_activity(raw)
-                if item is not None:
-                    items.append(item)
-            except (KeyError, TypeError, ValueError) as e:
-                snippet = json.dumps(raw, ensure_ascii=False)[:200]
-                logger.error("Failed to parse activities for %s: %s -- raw: %s", uid, e, snippet)
-        logger.info("Fetched %d activities for %s", len(items), uid)
+        next_url = ""
+        for page_no in range(_BACKFILL_MAX_PAGES):
+            if kind == "activities":
+                page = await self._fetch_activities_page(uid, next_url)
+            else:
+                page = await self._fetch_kind_page(
+                    uid, kind, _BACKFILL_PAGE_SIZE, page_no * _BACKFILL_PAGE_SIZE
+                )
+            items.extend(i for i in page.items if i.created_time.timestamp() >= since_ts)
+            # Stop once a whole page is older than the cutoff. Judging by the whole
+            # page, not the last entry, tolerates pinned items and unsorted pins.
+            if not page.raw_ts or max(page.raw_ts) < since_ts or page.is_end:
+                break
+            if kind == "activities":
+                next_url = page.next_url
+                if not next_url:
+                    break
+        else:
+            logger.warning(
+                "Backfill %s for %s hit the %d-page cap; older entries not fetched",
+                kind, uid, _BACKFILL_MAX_PAGES,
+            )
+        logger.info("Backfill fetched %d %s for %s since cutoff", len(items), kind, uid)
         return items
+
+    def _kinds(self) -> list[str]:
+        kinds = list(_ENDPOINTS)
+        if self._include_activities:
+            kinds.append("activities")
+        return kinds
 
     async def fetch_all(self, uid: str) -> tuple[list[Item], FetchErrors]:
         """Fetch answers, pins, articles, and (optionally) activities;
@@ -269,17 +346,30 @@ class ZhihuClient:
         Returns:
             (items, errors) where errors are (message, is_critical) tuples.
         """
+
+        async def fetch(kind: str) -> list[Item]:
+            if kind == "activities":
+                return await self._fetch_activities(uid)
+            return await self._fetch_kind(uid, kind)
+
+        return await self._collect(uid, fetch)
+
+    async def fetch_since(self, uid: str, since_ts: int) -> tuple[list[Item], FetchErrors]:
+        """Backfill: every kind created at or after since_ts (unix seconds), paged."""
+
+        async def fetch(kind: str) -> list[Item]:
+            return await self._fetch_kind_since(uid, kind, since_ts)
+
+        return await self._collect(uid, fetch)
+
+    async def _collect(
+        self, uid: str, fetch: Callable[[str], Awaitable[list[Item]]]
+    ) -> tuple[list[Item], FetchErrors]:
         items: list[Item] = []
         errors: FetchErrors = []
-        kinds = list(_ENDPOINTS)
-        if self._include_activities:
-            kinds.append("activities")
-        for kind in kinds:
+        for kind in self._kinds():
             try:
-                if kind == "activities":
-                    items.extend(await self._fetch_activities(uid))
-                else:
-                    items.extend(await self._fetch_kind(uid, kind))
+                items.extend(await fetch(kind))
             except httpx.HTTPStatusError as e:
                 code = e.response.status_code
                 if code in _AUTH_ERROR_CODES:

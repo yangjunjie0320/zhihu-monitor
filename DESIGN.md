@@ -21,6 +21,13 @@ launchd 常驻（无 Docker）、Cookie 从本机 Chrome 自动刷新。
 - `--dry-run`：真实抓取、做差异检测、组卡片，只打日志；
   不发消息、不写 history/state/archive/sent/cookie 文件（避免污染正式运行状态）。
   无需 app_id/app_secret 即可运行。
+- `--backfill-since "YYYY-MM-DD[ HH:MM]"`（北京时间）：补抓模式，跑一次就退出。
+  用于 Cookie 失效等中断之后补回漏掉的内容。每类内容按页往前翻（每页 20 条，
+  每类最多 10 页），只保留创建时间不早于 since 的条目，再与 history 比对去重，
+  所以 since 往前多给一些也不会重复推送。新条目照常写 history、归档，按创建时间
+  从早到晚、每 10 条一张 `[补发]` 卡片推送。任一类内容抓取失败（含 401）就整体
+  中止，不推送也不写入。不改 state.json（避免和运行中的服务争写），
+  可与 `--dry-run` 组合先预览。
 - `--list-chats`：列出机器人所在的群（`chat_id\t群名`）后退出，用于配置 chat_ids。
 - 单轮内任何异常只记 ERROR 不退出服务；配置/Cookie 文件缺失属启动失败，exit 1。
 
@@ -81,6 +88,7 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 | 卡片 | 触发 | 限频 |
 |---|---|---|
 | [NEW] 新内容 | 首次见到的 item | 每次 |
+| [补发] 补抓内容 | `--backfill-since` 找到的新条目，每卡最多 10 条 | 手动触发 |
 | [OK] 心跳 | silence_hours 无新内容 | 触发后重置计时 |
 | [ERROR] 错误报告 | 有 critical 错误积累 | error_report_interval_hours / 用户 |
 | [COOKIE] 过期提醒 | z_c0 距过期 < 阈值 / z_c0 缺失，或持续 401 | cookie_reminder_interval_days，全局 |

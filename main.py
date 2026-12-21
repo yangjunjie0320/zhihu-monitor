@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import logging
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import lark_oapi as lark
@@ -16,7 +16,7 @@ from src.config import Settings, load_settings
 from src.cookies import load_cookie_header
 from src.pipeline import Pipeline
 from src.sender import Sender
-from src.timeutil import now_beijing
+from src.timeutil import BEIJING_TZ, now_beijing
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,19 @@ def build_lark_client(settings: Settings) -> lark.Client:
     return lark.Client.builder().app_id(settings.app_id).app_secret(settings.app_secret).build()
 
 
-async def _run(settings: Settings, *, once: bool, dry_run: bool) -> None:
+def parse_since(value: str) -> datetime:
+    """Parse `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` as Beijing time."""
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=BEIJING_TZ)
+        except ValueError:
+            continue
+    raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD[ HH:MM], got {value!r}")
+
+
+async def _run(
+    settings: Settings, *, once: bool, dry_run: bool, backfill_since: datetime | None = None
+) -> int:
     async with httpx.AsyncClient() as http:
         sender = None
         if not dry_run:
@@ -38,6 +50,10 @@ async def _run(settings: Settings, *, once: bool, dry_run: bool) -> None:
                 )
             sender = Sender(build_lark_client(settings), settings.data_dir)
         pipeline = Pipeline(settings, http, sender)
+        if backfill_since is not None:
+            failed = await pipeline.run_backfill(backfill_since)
+            logger.info("backfill finished, failed users=%d", failed)
+            return 1 if failed else 0
         # NOTE: "zhihu-monitor started" / "next fire" wording is a contract
         # with maintain/verify.sh grep assertions; change both together.
         logger.info(
@@ -50,7 +66,7 @@ async def _run(settings: Settings, *, once: bool, dry_run: bool) -> None:
         if once:
             await pipeline.run_once()
             logger.info("single round finished")
-            return
+            return 0
 
         interval = settings.interval_minutes * 60
         while True:
@@ -71,6 +87,11 @@ def main() -> int:
     parser.add_argument(
         "--dry-run", action="store_true",
         help="fetch and build cards but write/send nothing (no app credentials needed)",
+    )
+    parser.add_argument(
+        "--backfill-since", type=parse_since, metavar="'YYYY-MM-DD[ HH:MM]'",
+        help="one-off: push content created since this Beijing time that history "
+        "has not seen, then exit",
     )
     parser.add_argument(
         "--list-chats", action="store_true",
@@ -101,7 +122,14 @@ def main() -> int:
         return 1
 
     try:
-        asyncio.run(_run(settings, once=args.once, dry_run=args.dry_run))
+        return asyncio.run(
+            _run(
+                settings,
+                once=args.once,
+                dry_run=args.dry_run,
+                backfill_since=args.backfill_since,
+            )
+        )
     except KeyboardInterrupt:
         logger.info("zhihu-monitor stopped by user")
     return 0
