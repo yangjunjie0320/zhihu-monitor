@@ -1,6 +1,6 @@
 import time
 
-from src.cookie_refresh import write_netscape
+from src.cookie_refresh import to_unix_expiry, write_netscape
 from src.cookies import days_until_expiry, load_cookie_header, login_anchor_expires
 
 FUTURE = int(time.time()) + 90 * 86400
@@ -65,3 +65,11 @@ def test_days_until_expiry_missing_anchor_is_zero(tmp_path):
     write_netscape([_cookie("d_c0", "dev")], target)
     assert days_until_expiry(target, threshold_days=7) == 0
     assert days_until_expiry(tmp_path / "absent.txt", threshold_days=7) == 0
+
+
+def test_to_unix_expiry_converts_chrome_epoch():
+    # z_c0 as read from Chrome on the mac mini, 2027-06-19 23:17:14 +08:00
+    assert to_unix_expiry(13457891834295212) == 1813418234
+    assert to_unix_expiry(1813418234) == 1813418234
+    assert to_unix_expiry(0) == 0
+    assert to_unix_expiry(None) == 0

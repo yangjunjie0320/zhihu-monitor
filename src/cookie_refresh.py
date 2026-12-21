@@ -32,6 +32,21 @@ _last_refresh: float | None = None
 _EXTRACT_TIMEOUT_SECONDS = 60
 
 
+# Chrome stores expiry as microseconds since 1601-01-01; yt-dlp passes it
+# through unconverted. Anything this large cannot be unix seconds.
+_CHROME_EPOCH_OFFSET = 11644473600
+_CHROME_TIME_THRESHOLD = 10**14
+
+
+def to_unix_expiry(expires: int | float | None) -> int:
+    """Normalize a cookie expiry to unix seconds (0 = session cookie)."""
+    if not expires:
+        return 0
+    if expires > _CHROME_TIME_THRESHOLD:
+        return int(expires / 1_000_000 - _CHROME_EPOCH_OFFSET)
+    return int(expires)
+
+
 def _extract_chrome_cookies_sync(chrome_profile: str) -> list[dict]:
     """Decrypt Chrome's cookie store and return zhihu cookies as dicts."""
     from yt_dlp.cookies import extract_cookies_from_browser
@@ -45,7 +60,7 @@ def _extract_chrome_cookies_sync(chrome_profile: str) -> list[dict]:
             "domain": c.domain,
             "path": c.path or "/",
             "secure": bool(c.secure),
-            "expires": int(c.expires) if c.expires else 0,
+            "expires": to_unix_expiry(c.expires),
             "name": c.name,
             "value": c.value or "",
             "httpOnly": bool(c._rest and ("HTTPOnly" in c._rest or "httponly" in c._rest)),
