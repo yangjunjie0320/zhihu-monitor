@@ -202,7 +202,7 @@ _ENDPOINTS = {
 FetchErrors = list[tuple[str, bool]]
 
 _BACKFILL_PAGE_SIZE = 20
-_BACKFILL_MAX_PAGES = 10
+_BACKFILL_MAX_PAGES = 30
 
 
 class _Page:
