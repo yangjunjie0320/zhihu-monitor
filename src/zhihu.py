@@ -339,6 +339,11 @@ class ZhihuClient:
             kinds.append("activities")
         return kinds
 
+    @property
+    def kind_count(self) -> int:
+        """Requests attempted per user and round; each failed kind yields one error."""
+        return len(self._kinds())
+
     async def fetch_all(self, uid: str) -> tuple[list[Item], FetchErrors]:
         """Fetch answers, pins, articles, and (optionally) activities;
         one kind failing does not block the rest.
@@ -379,8 +384,10 @@ class ZhihuClient:
                     errors.append((f"{kind} API error for {uid}: HTTP {code}", False))
                 logger.warning("HTTP %d fetching %s for %s", code, kind, uid)
             except httpx.HTTPError as e:
-                errors.append((f"{kind} network error for {uid}: {e}", False))
-                logger.warning("Network error fetching %s for %s: %s", kind, uid, e)
+                # httpx timeouts stringify to "": the type name is the only clue
+                detail = f"{type(e).__name__}: {e}"
+                errors.append((f"{kind} network error for {uid}: {detail}", False))
+                logger.warning("Network error fetching %s for %s: %s", kind, uid, detail)
             except ValueError as e:
                 errors.append((f"{kind} bad response for {uid}: {e}", False))
                 logger.warning("Bad response fetching %s for %s: %s", kind, uid, e)

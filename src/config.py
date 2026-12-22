@@ -31,6 +31,8 @@ class Settings:
     error_report_interval_hours: int = 24
     cookie_reminder_interval_days: int = 5
     auth_failure_threshold: int = 3
+    fetch_failure_threshold: int = 3
+    cookie_refresh_failure_threshold: int = 3
     monitor_activities: bool = False
     cookie_expiry_threshold_days: int = 7
     cookie_refresh_enabled: bool = True

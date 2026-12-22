@@ -12,9 +12,12 @@ import httpx
 import lark_oapi as lark
 
 from src import log
+from src.atomic_json import AtomicJsonError
 from src.config import Settings, load_settings
 from src.cookies import load_cookie_header
-from src.pipeline import Pipeline
+from src.health import HealthStore
+from src.pipeline import Pipeline, RoundResult
+from src.selfcheck import find_problems
 from src.sender import Sender
 from src.timeutil import BEIJING_TZ, now_beijing
 
@@ -35,6 +38,21 @@ def parse_since(value: str) -> datetime:
         except ValueError:
             continue
     raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD[ HH:MM], got {value!r}")
+
+
+def write_health(health: HealthStore, result: RoundResult, next_at: datetime | None) -> None:
+    """Record a finished round. A failed write must not stop monitoring."""
+    error = {"message": result.last_error} if result.last_error else None
+    try:
+        health.write(
+            status=result.status,
+            cycle=result.cycle,
+            next_cycle_at=next_at,
+            last_error=error,
+            mark_healthy=result.status == "healthy",
+        )
+    except AtomicJsonError:
+        logger.exception("failed to write health.json")
 
 
 async def _run(
@@ -68,14 +86,24 @@ async def _run(
             logger.info("single round finished")
             return 0
 
+        health = HealthStore(settings.data_dir / "health.json", read_only=dry_run)
+        users = len(settings.targets)
+        health.write(
+            status="starting", cycle=RoundResult(users=users).cycle,
+            next_cycle_at=None, last_error=None,
+        )
         interval = settings.interval_minutes * 60
         while True:
             try:
-                await pipeline.run_once()
-            except Exception:
+                result = await pipeline.run_once()
+            except Exception as e:
                 # A failed round must not kill the service; next round retries
                 logger.exception("monitoring round failed")
+                result = RoundResult(
+                    users=users, crashed_users=users, last_error=f"{type(e).__name__}: {e}"
+                )
             next_at = now_beijing() + timedelta(seconds=interval)
+            write_health(health, result, next_at)
             logger.info("next fire at %s (in %ds)", next_at.strftime("%Y-%m-%d %H:%M:%S"), interval)
             await asyncio.sleep(interval)
 
@@ -97,6 +125,10 @@ def main() -> int:
         "--list-chats", action="store_true",
         help="list chats the bot has joined (chat_id<TAB>name) and exit",
     )
+    parser.add_argument(
+        "--self-check", action="store_true",
+        help="validate config and environment offline, then exit (0 = ok)",
+    )
     args = parser.parse_args()
 
     try:
@@ -104,6 +136,15 @@ def main() -> int:
     except RuntimeError as e:
         print(f"config error: {e}", file=sys.stderr)
         return 1
+
+    if args.self_check:
+        logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+        problems = find_problems(settings, args.config)
+        for problem in problems:
+            logger.error("self-check: %s", problem)
+        if not problems:
+            logger.info("self-check passed")
+        return 1 if problems else 0
 
     if args.list_chats:
         from src.chats import list_chats

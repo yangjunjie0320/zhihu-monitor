@@ -3,6 +3,8 @@
 Layout:
 {
   "last_cookie_reminder": "<iso>",
+  "failures": {"fetch": N, "cookie_refresh": N},        # consecutive, global
+  "last_alert": {"fetch": "<iso>", "cookie_refresh": "<iso>"},
   "users": {
     "<uid>": {
       "last_check": "<iso>",
@@ -121,6 +123,29 @@ class StateStore:
     def reset_auth_failures(self, uid: str) -> None:
         if self._user(uid).pop("auth_failures", None) is not None:
             self._persist()
+
+    # --- service-wide consecutive failures (kind: "fetch" | "cookie_refresh") ---
+
+    def bump_failures(self, kind: str) -> int:
+        count = self.get_failures(kind) + 1
+        self._data.setdefault("failures", {})[kind] = count
+        self._persist()
+        return count
+
+    def get_failures(self, kind: str) -> int:
+        return int(self._data.get("failures", {}).get(kind, 0))
+
+    def reset_failures(self, kind: str) -> None:
+        if self._data.get("failures", {}).pop(kind, None) is not None:
+            self._persist()
+
+    def should_send_alert(self, kind: str, interval_hours: int) -> bool:
+        last = _parse_time(self._data.get("last_alert", {}).get(kind))
+        return last is None or now_beijing() - last > timedelta(hours=interval_hours)
+
+    def set_last_alert(self, kind: str) -> None:
+        self._data.setdefault("last_alert", {})[kind] = now_beijing().isoformat()
+        self._persist()
 
     # --- rate-limit helpers ---
 

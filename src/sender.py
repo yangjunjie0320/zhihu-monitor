@@ -64,12 +64,16 @@ class Sender:
         if not response.success():
             raise SendError(f"message create failed: code={response.code} msg={response.msg}")
 
-    async def send(self, chat_ids: list[str], card: dict) -> None:
+    async def send(self, chat_ids: list[str], card: dict) -> int:
         """Send a card to each chat with per-chat retry.
 
         One chat exhausting its retries is logged as ERROR and does not block
         the others; nothing is raised (pipeline already logs context).
+
+        Returns:
+            Number of chats that received the card.
         """
+        delivered = 0
         title = card_title(card)
         path = self._save_payload(card, chat_ids)
         content = json.dumps(card, ensure_ascii=False)
@@ -84,6 +88,7 @@ class Sender:
                     # "Card sent" wording is a contract with maintain/verify.sh
                     logger.info("Card sent [%s] -> %s", title, chat_id)
                     last_error = None
+                    delivered += 1
                     break
                 except Exception as e:
                     last_error = e
@@ -99,3 +104,4 @@ class Sender:
                     "Send [%s] to %s failed after %d attempts: %s",
                     title, chat_id, _MAX_ATTEMPTS, last_error,
                 )
+        return delivered

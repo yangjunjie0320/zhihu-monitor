@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime
 
 import httpx
@@ -24,6 +25,43 @@ logger = logging.getLogger(__name__)
 BACKFILL_CARD_SIZE = 10
 
 
+@dataclass
+class RoundResult:
+    """What one round did; main.py turns it into health.json."""
+
+    users: int = 0
+    attempted: int = 0  # requests
+    failed: int = 0
+    non_auth_failed: int = 0
+    new: int = 0
+    updated: int = 0
+    crashed_users: int = 0  # unexpected exceptions, not upstream errors
+    refresh_failures: int = 0  # consecutive
+    refresh_failing: bool = False  # past the alert threshold
+    last_error: str = ""
+
+    @property
+    def status(self) -> str:
+        if self.crashed_users:
+            return "failed"
+        if self.failed or self.refresh_failing:
+            return "degraded"
+        return "healthy"
+
+    @property
+    def cycle(self) -> dict[str, int]:
+        return {
+            "users": self.users,
+            "attempted": self.attempted,
+            "succeeded": self.attempted - self.failed,
+            "failed": self.failed,
+            "new": self.new,
+            "updated": self.updated,
+            "crashed_users": self.crashed_users,
+            "refresh_failures": self.refresh_failures,
+        }
+
+
 class Pipeline:
     """Runs monitoring rounds.
 
@@ -41,16 +79,18 @@ class Pipeline:
         self._history = ContentHistory(settings.data_dir)
         self._archive = Archive(settings.data_dir)
 
-    async def _notify(self, chat_ids: tuple[str, ...] | list[str], payload: dict) -> None:
+    async def _notify(self, chat_ids: tuple[str, ...] | list[str], payload: dict) -> bool:
         """Send a card to chats, or log it in dry-run. Send failures are
-        logged inside Sender, never raised: one chat failing must not block others."""
+        logged inside Sender, never raised: one chat failing must not block others.
+
+        Returns whether at least one chat received it."""
         if self._sender is None:
             logger.info(
                 "[dry-run] would send [%s] -> %s: %s",
                 card.card_title(payload), list(chat_ids), card.card_text(payload),
             )
-            return
-        await self._sender.send(list(chat_ids), payload)
+            return False
+        return await self._sender.send(list(chat_ids), payload) > 0
 
     async def _send_cookie_reminder(self, days_left: int) -> None:
         """Cookie reminder to all chats, rate limited globally."""
@@ -63,6 +103,58 @@ class Pipeline:
         await self._notify(self._settings.unique_chat_ids, card.cookie_card(days_left))
         if not self._dry_run:
             self._state.set_last_cookie_reminder()
+
+    async def _alert(self, kind: str, payload: dict) -> None:
+        """Service-wide alert to all chats, rate limited per kind."""
+        if not self._state.should_send_alert(kind, self._settings.error_report_interval_hours):
+            logger.debug("Alert %s suppressed by rate limit", kind)
+            return
+        logger.warning("Sending %s alert", kind)
+        # A network outage can take Feishu down too: only a delivered alert
+        # starts the rate limit, otherwise retry next round.
+        if await self._notify(self._settings.unique_chat_ids, payload):
+            self._state.set_last_alert(kind)
+
+    async def _refresh_cookies(self, result: RoundResult) -> None:
+        """Best-effort refresh; repeated failures alert before the old cookie dies."""
+        refresh = await refresh_from_chrome(self._settings, dry_run=self._dry_run)
+        if self._dry_run:
+            return
+        kind = "cookie_refresh"
+        if refresh is not None and refresh.ok:
+            self._state.reset_failures(kind)
+        elif refresh is not None:
+            self._state.bump_failures(kind)
+
+        # Throttled rounds keep reporting the last known streak
+        result.refresh_failures = self._state.get_failures(kind)
+        result.refresh_failing = (
+            result.refresh_failures >= self._settings.cookie_refresh_failure_threshold
+        )
+        if refresh is not None and not refresh.ok:
+            result.last_error = f"cookie refresh {refresh.reason}: {refresh.detail}"
+            if result.refresh_failing:
+                await self._alert(kind, card.refresh_failed_card(
+                    result.refresh_failures, refresh.reason, refresh.detail
+                ))
+
+    async def _check_outage(self, result: RoundResult) -> None:
+        """Alert when every request failed for several rounds in a row.
+
+        Pure auth failures are left to the cookie card.
+        """
+        if self._dry_run or not result.attempted:
+            return
+        if result.failed < result.attempted:
+            self._state.reset_failures("fetch")
+            return
+        count = self._state.bump_failures("fetch")
+        logger.warning(
+            "All %d requests failed this round (%d in a row): %s",
+            result.attempted, count, result.last_error,
+        )
+        if count >= self._settings.fetch_failure_threshold and result.non_auth_failed:
+            await self._alert("fetch", card.outage_card(count, result.last_error))
 
     def _handle_auth_errors(self, uid: str, errors: list[tuple[str, bool]]) -> bool:
         """Debounce transient 401s. Returns True when the failure is sustained
@@ -94,12 +186,19 @@ class Pipeline:
                 self._state.add_error(uid, message)
         return True
 
-    async def _process_user(self, target: MonitorTarget, client: ZhihuClient) -> None:
+    async def _process_user(
+        self, target: MonitorTarget, client: ZhihuClient, result: RoundResult
+    ) -> None:
         uid = target.user_id
         display = target.display_name
         logger.info("Processing user %s (%s) for %d chats", uid, display, len(target.chat_ids))
 
         items, errors = await client.fetch_all(uid)
+        result.attempted += client.kind_count
+        result.failed += len(errors)
+        result.non_auth_failed += sum(not critical for _, critical in errors)
+        if errors:
+            result.last_error = errors[-1][0]
 
         if self._handle_auth_errors(uid, errors):
             await self._send_cookie_reminder(0)
@@ -108,6 +207,8 @@ class Pipeline:
             new_items, updated_items = self._history.diff_batch(uid, items)
         else:
             new_items, updated_items = self._history.record_batch(uid, items)
+        result.new += len(new_items)
+        result.updated += len(updated_items)
 
         if new_items:
             logger.info("Found %d new items for %s (%s)", len(new_items), display, uid)
@@ -126,8 +227,17 @@ class Pipeline:
                     self._archive.save(item, version=self._history.version_count(uid, item.id))
 
         if not new_items and not updated_items:
-            logger.info("No changes for %s (%s)", display, uid)
-            if self._state.should_send_silence_reminder(uid, self._settings.silence_hours):
+            if errors:
+                logger.warning(
+                    "No changes seen for %s (%s), but %d/%d requests failed",
+                    display, uid, len(errors), client.kind_count,
+                )
+            else:
+                logger.info("No changes for %s (%s)", display, uid)
+            # Never claim "running normally" on a round that could not look
+            if not errors and self._state.should_send_silence_reminder(
+                uid, self._settings.silence_hours
+            ):
                 logger.info("Sending heartbeat for %s", display)
                 await self._notify(
                     target.chat_ids,
@@ -218,17 +328,18 @@ class Pipeline:
                 logger.exception("Backfill failed for %s", uid)
         return failed
 
-    async def run_once(self) -> None:
+    async def run_once(self) -> RoundResult:
         """One full round over all configured users.
 
         Raises:
             RuntimeError: If the cookie file is missing or unparseable.
         """
         settings = self._settings
+        result = RoundResult(users=len(settings.targets))
 
         # Best-effort refresh from Chrome first (throttled, failures keep old file)
         if settings.cookie_refresh_enabled:
-            await refresh_from_chrome(settings, dry_run=self._dry_run)
+            await self._refresh_cookies(result)
 
         # Re-read cookies every round so a refresh needs no restart
         cookie_header = load_cookie_header(settings.cookie_file)
@@ -245,10 +356,15 @@ class Pipeline:
         )
         for target in settings.targets:
             try:
-                await self._process_user(target, client)
-            except Exception:
+                await self._process_user(target, client, result)
+            except Exception as e:
                 # One user failing must not block the others
                 logger.exception("Failed to process user %s", target.user_id)
+                result.crashed_users += 1
+                result.last_error = f"{target.user_id}: {type(e).__name__}: {e}"
+
+        await self._check_outage(result)
 
         if not self._dry_run:
             self._archive.cleanup(settings.archive_max_days)
+        return result

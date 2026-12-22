@@ -16,7 +16,9 @@ launchd 常驻（无 Docker）、Cookie 从本机 Chrome 自动刷新。
 
 - 服务模式：`python -u main.py --config config.yaml`，内部循环，每轮结束打
   `next fire`日志后 sleep。启动打 `zhihu-monitor started`。
-  这两条日志措辞与 `maintain/verify.sh` 的 grep 断言是契约，两边同步改。
+  启动时和每轮结束写 `data/health.json`，部署门禁和 `svc status` 只读它。
+- `--self-check`：离线自检后退出（0 通过）：配置可解析、权限 600、凭证和
+  chat_ids 齐全、cookie 文件可用、状态文件可解析、`security` 命令存在。
 - `--once`：跑一轮就退出。
 - `--dry-run`：真实抓取、做差异检测、组卡片，只打日志；
   不发消息、不写 history/state/archive/sent/cookie 文件（避免污染正式运行状态）。
@@ -45,8 +47,11 @@ src/
 ├── history.py     # data/history/{uid}/{item_id}.json 版本历史，差异检测
 ├── archive.py     # data/archive/{date}/{type}/ 归档 + 按龄清理
 ├── state.py       # data/state.json（原子写）：心跳/错误/防抖/提醒时间戳
+├── health.py      # data/health.json 健康档案（remote-service skill 模板，勿单独改）
+├── atomic_json.py # 原子写 JSON（同上）
+├── selfcheck.py   # --self-check 的离线检查项
 ├── pipeline.py    # 单轮流程：刷新 cookie→抓取→分级→判重→归档→通知
-├── cookie_refresh.py  # 从本机 Chrome 提取 zhihu cookie，原子写回 Netscape 文件
+├── cookie_refresh.py  # 子进程里从本机 Chrome 提取 zhihu cookie，原子写回 Netscape 文件
 ├── cookies.py     # Netscape cookie 解析 + z_c0 真实过期检查
 ├── text.py        # strip_html / extract_summary
 ├── timeutil.py    # 北京时区转换
@@ -78,7 +83,9 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 | 401/403/400 连续 >= auth_failure_threshold 轮 | critical | 记入 state，发 Cookie 失效卡（限频） |
 | API 5xx / 网络错误 | non-critical | WARNING，仅日志 |
 | 响应结构变化（解析失败） | non-critical | ERROR + raw 片段，仅日志，跳过该条 |
+| 连续 >= fetch_failure_threshold 轮所有请求都失败 | critical | 发抓取中断卡（限频）；纯 401 由 Cookie 失效卡负责，不重复发 |
 | Cookie 刷新失败（Chrome 未登录/Keychain 拒绝等） | non-critical | WARNING，继续用旧 cookie 文件 |
+| Cookie 刷新连续失败 >= cookie_refresh_failure_threshold 次 | critical | 发刷新失败卡，写明原因和处理办法（限频） |
 | 消息发送失败（单 chat 重试耗尽） | critical | ERROR + 响应码，不阻塞其他 chat |
 
 单个用户失败不阻塞其他用户。
@@ -89,7 +96,9 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 |---|---|---|
 | [NEW] 新内容 | 首次见到的 item | 每次 |
 | [补发] 补抓内容 | `--backfill-since` 找到的新条目，每卡最多 10 条 | 手动触发 |
-| [OK] 心跳 | silence_hours 无新内容 | 触发后重置计时 |
+| [OK] 心跳 | silence_hours 无新内容，且本轮该用户抓取无错误 | 触发后重置计时 |
+| [ERROR] 抓取中断 | 连续多轮所有请求都失败 | error_report_interval_hours，全局 |
+| [COOKIE] 自动刷新失败 | Cookie 刷新连续失败 | error_report_interval_hours，全局 |
 | [ERROR] 错误报告 | 有 critical 错误积累 | error_report_interval_hours / 用户 |
 | [COOKIE] 过期提醒 | z_c0 距过期 < 阈值 / z_c0 缺失，或持续 401 | cookie_reminder_interval_days，全局 |
 | [DEBUG] 调试 | debug_mode=true | 每轮 |
@@ -108,6 +117,15 @@ updated（只归档不推卡片）；不变 → 跳过。history 永不删除。
 单 JSON 文件，写入走临时文件 + os.replace。errors 带时间戳，读取时过滤
 24h TTL；auth_failures 计数超过 24h 未更新视为过期归零。
 旧版 seen_ids 已废弃（判重职责在 history）。
+全局另记抓取、Cookie 刷新两个连续失败计数（failures），成功即清零；对应告警的
+限频时间（last_alert）只在至少一个群送达后才更新，断网时发不出去的告警下轮重试。
+
+## 健康档案（data/health.json）
+
+结构见 remote-service skill 的 contracts.md，只有常驻模式写。每轮结束的 status：
+- `failed`：本轮出现未预期异常（代码或本地环境问题，部署门禁会回滚）；
+- `degraded`：有请求失败，或 Cookie 刷新连续失败达到阈值（上游或授权问题，不回滚）；
+- `healthy`：其余情况。
 
 ## 配置（config.yaml，不入 git；模板 config.example.yaml）
 
@@ -116,6 +134,7 @@ targets（user_id/user_name/chat_ids 列表，一个用户一条，chat_ids 为�
 cookie_file、data_dir、log_dir、interval_minutes、debug_mode、
 archive_max_days、silence_hours、error_report_interval_hours、
 cookie_reminder_interval_days、auth_failure_threshold、
+fetch_failure_threshold、cookie_refresh_failure_threshold（默认都是 3）、
 monitor_activities（默认 false；开启后所有 target 的动态并入监控，
 首次开启前需预热 history，否则最近一页旧动态会全量推送）、
 cookie_expiry_threshold_days、cookie_refresh_enabled、
@@ -133,6 +152,16 @@ Netscape 格式 `cookies/zhihu.com_cookies.txt`。启动缺失即 fatal。每轮
 （同目录临时文件 + os.replace）。节流 cookie_refresh_min_interval_minutes
 （默认 60）。任何失败 WARNING 并继续用旧文件。dry-run 只提取校验不写。
 
+**提取必须在独立子进程里跑**（`python -m src.cookie_refresh`，自成进程组），
+超时 60 秒就 SIGKILL 整组。yt-dlp 会调用 `security` 读 Keychain，没有授权时
+它会无限等弹窗。2026-12-22 的故障：提取跑在 asyncio 默认线程池里，超时只是
+不再等待，线程没有释放；14 次后线程池占满，DNS 解析和飞书发送也用这个池，
+全部请求超时，且没有告警。子进程自带定时器，父进程中途退出也不会留下孤儿。
+
+失败原因分类：`keychain_timeout`（弹窗没人点）、`keychain_denied`（被拒绝，
+或在 SSH 会话里运行：SSH 会话无权访问登录钥匙串，所以手动经 SSH 跑
+`--once` / `--backfill-since` 时出现它是正常的）、`not_logged_in`、`no_chrome`、`error`。
+
 **过期判断**：读 cookie 文件里 `z_c0` 的 expires 字段（真实过期时间），
 距过期 < cookie_expiry_threshold_days 或 `z_c0` 缺失即提醒。
 沿 feishu-link 的生产结论：Playwright 定期访问网站无法给 session cookie
@@ -142,8 +171,8 @@ cookie 真过期时需在部署机 Chrome 里重新登录知乎一次，服务�
 ## 部署
 
 远端 yangjunjie@yangjunjie-mac-mini，launchd gui 域常驻（KeepAlive），
-脚本见 ../../maintain/。代码走 git（github.com:yangjunjie0320/zhihu-monitor），
-config.yaml 走 rsync（cookie 文件只作首次种子，远端自刷新），
+用 remote-service skill 的 `svc` 部署，声明在 ../../maintain/service.conf。
+cookie 文件只作首次种子，远端自刷新；
 data/ 以远端为准永不从本机覆盖。
 远端前置：装 Chrome 并登录知乎一次；首次运行 Keychain
 「Chrome Safe Storage」授权选「始终允许」。

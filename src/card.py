@@ -139,6 +139,46 @@ def cookie_card(days_left: int) -> dict:
     )
 
 
+def outage_card(rounds: int, detail: str) -> dict:
+    return _card(
+        "[ERROR] 知乎抓取中断",
+        "red",
+        [{
+            "tag": "markdown",
+            "content": (
+                f"已连续 **{rounds}** 轮所有请求都失败，期间的新内容不会推送。\n"
+                f"最近的错误：{detail}\n"
+                "请检查部署机的网络和服务日志；恢复后可用 --backfill-since 补抓。"
+            ),
+        }],
+    )
+
+
+_REFRESH_HINTS = {
+    "keychain_timeout": (
+        "部署机屏幕上有钥匙串授权弹窗没人处理。请输入登录密码并点「始终允许」。"
+    ),
+    "keychain_denied": "钥匙串拒绝访问。请在部署机上重新授权，并点「始终允许」。",
+    "not_logged_in": "部署机的 Chrome 没有登录知乎。请在那台 Chrome 里重新登录一次。",
+    "no_chrome": "部署机上找不到 Chrome 的 Cookie 数据库。请打开 Chrome 并登录知乎。",
+}
+
+
+def refresh_failed_card(count: int, reason: str, detail: str) -> dict:
+    hint = _REFRESH_HINTS.get(reason, f"原因：{detail}")
+    return _card(
+        "[COOKIE] Cookie 自动刷新失败",
+        "orange",
+        [{
+            "tag": "markdown",
+            "content": (
+                f"已连续 **{count}** 次无法从 Chrome 刷新知乎 Cookie。\n{hint}\n"
+                "监控会继续使用现有 Cookie，等它失效后将无法抓取。"
+            ),
+        }],
+    )
+
+
 def debug_card(uid: str, info: dict) -> dict:
     info_lines = "\n".join(f"- **{k}**: {v}" for k, v in info.items())
     return _card(
